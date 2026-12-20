@@ -6,6 +6,7 @@ import (
 
 	"github.com/kyle-233/go-auth-new/internal/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type UserRepository struct {
@@ -202,28 +203,62 @@ func (r *UserRepository) UpdatePasswordIfUnchanged(
 	userID uint,
 	oldHashedPassword string,
 	newHashedPassword string,
-) error {
-	result := r.db.
-		Model(&model.User{}).
-		Where(
-			"id = ? AND password = ?",
-			userID,
-			oldHashedPassword,
-		).
-		Updates(map[string]interface{}{
-			"password":      newHashedPassword,
-			"token_version": gorm.Expr("token_version + 1"),
-		})
-
-	if result.Error != nil {
-		return result.Error
+) ([]model.UserSession, error) {
+	if userID == 0 {
+		return nil, errors.New("invalid user id")
 	}
 
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+	var sessions []model.UserSession
+
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		// 1. 锁定用户记录，串行化同一用户的认证状态变更
+		var user model.User
+
+		if err := tx.
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&user, userID).Error; err != nil {
+			return err
+		}
+
+		// 2. 检查密码 Hash 是否仍然是读取时的旧值
+		if user.Password != oldHashedPassword {
+			return gorm.ErrRecordNotFound
+		}
+
+		// 3. 查询该用户尚未撤销的 Session
+		if err := tx.
+			Where("user_id = ? AND revoked_at IS NULL", userID).
+			Find(&sessions).Error; err != nil {
+			return err
+		}
+
+		// 4. 更新密码并递增 TokenVersion
+		result := tx.Model(&model.User{}).
+			Where("id = ?", userID).
+			Updates(map[string]interface{}{
+				"password":      newHashedPassword,
+				"token_version": gorm.Expr("token_version + 1"),
+			})
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		// 5. 撤销该用户所有未撤销 Session
+		return tx.Model(&model.UserSession{}).
+			Where("user_id = ? AND revoked_at IS NULL", userID).
+			Update("revoked_at", time.Now()).Error
+	})
+
+	if err != nil {
+		return nil, err
 	}
 
-	return nil
+	return sessions, nil
 }
 
 // IncrementTokenVersion 递增用户 TokenVersion，使所有旧 Token 失效

@@ -73,7 +73,21 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 
 	// 2. 调用 Service
-	result, refreshToken, err := h.authService.Login(c.Request.Context(), req)
+	deviceName := c.GetHeader("X-Device-Name")
+	if deviceName == "" {
+		deviceName = "Unknown Device"
+	}
+	device := dto.CreateSessionRequest{
+		DeviceName: deviceName,
+		UserAgent:  c.Request.UserAgent(),
+		IPAddress:  c.ClientIP(),
+	}
+
+	result, refreshToken, err := h.authService.Login(
+		c.Request.Context(),
+		req,
+		device,
+	)
 
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidCredentials) {
@@ -129,6 +143,8 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 		response.Fail(c, http.StatusUnauthorized, 40101, "invalid refresh token")
 		return
 	}
+
+	c.SetSameSite(http.SameSiteLaxMode)
 
 	// 3. 更新 Refresh Token Cookie
 	c.SetCookie(

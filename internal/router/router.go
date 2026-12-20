@@ -18,6 +18,7 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 	userRepo := repository.NewUserRepository(db)
 	emailVerificationRepo := repository.NewEmailVerificationRepository(db)
 	passwordResetRepo := repository.NewPasswordResetRepository(db)
+	sessionRepo := repository.NewUserSessionRepository(db)
 
 	// 初始化 Redis Store
 	refreshTokenStore := redis.NewRefreshTokenStore(redisClient)
@@ -25,6 +26,11 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 	passwordResetRateLimitStore := redis.NewPasswordResetRateLimitStore(redisClient)
 
 	// 初始化 Service
+	sessionService := service.NewSessionService(
+		sessionRepo,
+		refreshTokenStore,
+		cfg,
+	)
 	userService := service.NewUserService(userRepo, refreshTokenStore)
 	emailService := service.NewEmailService(cfg)
 	emailVerificationService := service.NewEmailVerificationService(
@@ -34,7 +40,13 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 		emailRateLimitStore,
 		cfg,
 	)
-	authService := service.NewAuthService(userRepo, cfg, refreshTokenStore, emailVerificationService)
+	authService := service.NewAuthService(
+		userRepo,
+		cfg,
+		refreshTokenStore,
+		emailVerificationService,
+		sessionService,
+	)
 	passwordResetService := service.NewPasswordResetService(
 		passwordResetRepo,
 		userRepo,
@@ -53,6 +65,7 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 	passwordResetHandler := handler.NewPasswordResetHandler(
 		passwordResetService,
 	)
+	sessionHandler := handler.NewSessionHandler(sessionService)
 
 	// 注册路由
 	api := r.Group("/api/v1")
@@ -88,7 +101,13 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 
 		// 需要登录认证的路由
 		protected := api.Group("")
-		protected.Use(middleware.AuthMiddleware(cfg, userRepo))
+		protected.Use(
+			middleware.AuthMiddleware(
+				cfg,
+				userRepo,
+				sessionRepo,
+			),
+		)
 		{
 			// 后续需要登录才能访问的接口
 
@@ -99,6 +118,10 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 			protected.PATCH("/users/me/password", userHandler.ChangePassword)
 
 			protected.POST("/auth/logout-all", authHandler.LogoutAll)
+
+			// Session 管理
+			protected.GET("/sessions", sessionHandler.GetSessions)
+			protected.DELETE("/sessions/:sessionID", sessionHandler.RevokeSession)
 		}
 	}
 }

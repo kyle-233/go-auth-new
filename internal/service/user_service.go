@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/kyle-233/go-auth-new/internal/dto"
@@ -232,9 +233,8 @@ func (s *UserService) ChangePassword(
 		return err
 	}
 
-	// 8. 更新密码并递增 TokenVersion
-	// 使用旧密码 Hash 作为更新条件，避免并发修改密码造成覆盖。
-	err = s.userRepo.UpdatePasswordIfUnchanged(
+	// 8. 更新密码、递增 TokenVersion、撤销 Session
+	sessions, err := s.userRepo.UpdatePasswordIfUnchanged(
 		userID,
 		user.Password,
 		string(hashedPassword),
@@ -248,11 +248,16 @@ func (s *UserService) ChangePassword(
 		return err
 	}
 
-	// 9. 清理该用户所有 Refresh Token
-	// TokenVersion 已经递增，即使 Redis 清理失败，旧 Token 也无法通过认证。
-	if err := s.refreshTokenStore.RevokeAll(ctx, userID); err != nil {
+	// 9. 清理 Redis 中所有 Session 的 Refresh Token
+	sessionTTLs := buildSessionTTLs(sessions, time.Now())
+
+	if err := s.refreshTokenStore.RevokeAll(
+		ctx,
+		userID,
+		sessionTTLs,
+	); err != nil {
 		log.Printf(
-			"failed to revoke refresh tokens after password change, userID=%d: %v",
+			"failed to revoke refresh tokens after password change, userID=%d, error=%v",
 			userID,
 			err,
 		)

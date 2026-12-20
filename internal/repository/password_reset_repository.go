@@ -85,9 +85,24 @@ func (r *PasswordResetRepository) ConsumeAndUpdatePassword(
 	userID uint,
 	hashedPassword string,
 	now time.Time,
-) error {
-	return r.db.Transaction(func(tx *gorm.DB) error {
-		// 1. 原子消费 Token
+) ([]model.UserSession, error) {
+	if id == 0 || userID == 0 {
+		return nil, errors.New("invalid password reset parameters")
+	}
+
+	var sessions []model.UserSession
+
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		// 1. 锁定用户记录
+		var user model.User
+
+		if err := tx.
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&user, userID).Error; err != nil {
+			return err
+		}
+
+		// 2. 原子消费密码重置 Token
 		result := tx.
 			Model(&model.PasswordReset{}).
 			Where(
@@ -106,7 +121,14 @@ func (r *PasswordResetRepository) ConsumeAndUpdatePassword(
 			return gorm.ErrRecordNotFound
 		}
 
-		// 2. 更新用户密码
+		// 3. 查询所有未撤销 Session
+		if err := tx.
+			Where("user_id = ? AND revoked_at IS NULL", userID).
+			Find(&sessions).Error; err != nil {
+			return err
+		}
+
+		// 4. 更新密码并递增 TokenVersion
 		userResult := tx.Model(&model.User{}).
 			Where("id = ?", userID).
 			Updates(map[string]interface{}{
@@ -122,8 +144,17 @@ func (r *PasswordResetRepository) ConsumeAndUpdatePassword(
 			return gorm.ErrRecordNotFound
 		}
 
-		return nil
+		// 5. 撤销所有未撤销 Session
+		return tx.Model(&model.UserSession{}).
+			Where("user_id = ? AND revoked_at IS NULL", userID).
+			Update("revoked_at", now).Error
 	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	return sessions, nil
 }
 
 // ReplaceByUserID 删除用户旧的密码重置记录，并创建新的记录

@@ -47,6 +47,7 @@ func main() {
 		&model.User{},
 		&model.EmailVerification{},
 		&model.PasswordReset{},
+		&model.UserSession{},
 	); err != nil {
 		log.Fatalf("用户表迁移失败: %v", err)
 	}

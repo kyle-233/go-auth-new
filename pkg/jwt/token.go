@@ -18,6 +18,8 @@ const (
 type Claims struct {
 	TokenType    string `json:"token_type"`
 	TokenVersion int    `json:"token_version"`
+	SessionID    string `json:"session_id"`
+
 	jwtv5.RegisteredClaims
 }
 
@@ -32,27 +34,12 @@ func generateJTI() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// 生成 Token
-func GenerateToken(
-	secret string,
-	userID uint,
-	tokenType string,
-	expire time.Duration,
-) (string, string, error) {
-	return GenerateTokenWithVersion(
-		secret,
-		userID,
-		tokenType,
-		1,
-		expire,
-	)
-}
-
 func GenerateTokenWithVersion(
 	secret string,
 	userID uint,
 	tokenType string,
 	tokenVersion int,
+	sessionID string,
 	expire time.Duration,
 ) (string, string, error) {
 
@@ -73,6 +60,10 @@ func GenerateTokenWithVersion(
 		return "", "", errors.New("invalid token version")
 	}
 
+	if sessionID == "" {
+		return "", "", errors.New("session ID is empty")
+	}
+
 	if expire <= 0 {
 		return "", "", errors.New("invalid token expiration")
 	}
@@ -87,6 +78,7 @@ func GenerateTokenWithVersion(
 	claims := Claims{
 		TokenType:    tokenType,
 		TokenVersion: tokenVersion,
+		SessionID:    sessionID,
 		RegisteredClaims: jwtv5.RegisteredClaims{
 			Subject:   strconv.FormatUint(uint64(userID), 10),
 			ID:        jti,
@@ -162,6 +154,10 @@ func ParseToken(
 
 	if claims.TokenVersion < 1 {
 		return nil, errors.New("invalid token version")
+	}
+
+	if claims.SessionID == "" {
+		return nil, errors.New("missing session ID")
 	}
 
 	return claims, nil

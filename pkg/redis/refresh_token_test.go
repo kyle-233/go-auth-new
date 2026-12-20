@@ -23,8 +23,16 @@ func TestRefreshTokenStore(t *testing.T) {
 	jti := "test-refresh-123"
 	userID := uint(1001)
 
+	sessionID := "test-session-123"
+
 	// 保存
-	err := store.Save(ctx, jti, userID, time.Minute)
+	err := store.Save(
+		ctx,
+		jti,
+		userID,
+		sessionID,
+		time.Minute,
+	)
 	require.NoError(t, err)
 
 	// 查询
@@ -33,7 +41,7 @@ func TestRefreshTokenStore(t *testing.T) {
 	require.Equal(t, userID, actualUserID)
 
 	// 删除
-	err = store.Delete(ctx, jti, userID)
+	err = store.Delete(ctx, jti, userID, sessionID)
 	require.NoError(t, err)
 
 	// 再次查询应该不存在

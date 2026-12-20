@@ -30,6 +30,7 @@ type AuthService struct {
 	cfg                      *config.Config
 	refreshTokenStore        *redis.RefreshTokenStore
 	emailVerificationService *EmailVerificationService
+	sessionService           *SessionService
 }
 
 type RefreshResult struct {
@@ -42,12 +43,14 @@ func NewAuthService(
 	cfg *config.Config,
 	refreshTokenStore *redis.RefreshTokenStore,
 	emailVerificationService *EmailVerificationService,
+	sessionService *SessionService,
 ) *AuthService {
 	return &AuthService{
 		userRepo:                 userRepo,
 		cfg:                      cfg,
 		refreshTokenStore:        refreshTokenStore,
 		emailVerificationService: emailVerificationService,
+		sessionService:           sessionService,
 	}
 }
 
@@ -136,6 +139,7 @@ func (s *AuthService) Register(req *dto.RegisterRequest) (*dto.UserResponse, err
 func (s *AuthService) Login(
 	ctx context.Context,
 	req dto.LoginRequest,
+	device dto.CreateSessionRequest,
 ) (*dto.LoginResponse, string, error) {
 
 	// 1. 规范化邮箱
@@ -156,47 +160,74 @@ func (s *AuthService) Login(
 		[]byte(user.Password),
 		[]byte(req.Password),
 	)
-
 	if err != nil {
 		return nil, "", ErrInvalidCredentials
 	}
 
-	// 4. 生成 Access Token
+	// 4. 创建登录 Session
+	device.UserID = user.ID
+
+	session, err := s.sessionService.CreateSession(device)
+	if err != nil {
+		return nil, "", err
+	}
+
+	sessionID := session.SessionID
+
+	// 如果后续步骤失败，撤销刚创建的 Session
+	rollbackSession := func() {
+		if err := s.sessionService.RevokeSession(ctx, user.ID, sessionID); err != nil {
+			log.Printf(
+				"rollback session failed, userID=%d, sessionID=%s, error=%v",
+				user.ID,
+				sessionID,
+				err,
+			)
+		}
+	}
+
+	// 5. 生成 Access Token
 	accessToken, _, err := jwtUtil.GenerateTokenWithVersion(
 		s.cfg.JWTAccessSecret,
 		user.ID,
 		jwtUtil.TokenTypeAccess,
 		user.TokenVersion,
+		sessionID,
 		s.cfg.JWTAccessExpire,
 	)
 	if err != nil {
+		rollbackSession()
 		return nil, "", err
 	}
 
-	// 5. 生成 Refresh Token
+	// 6. 生成 Refresh Token
 	refreshToken, refreshJTI, err := jwtUtil.GenerateTokenWithVersion(
 		s.cfg.JWTRefreshSecret,
 		user.ID,
 		jwtUtil.TokenTypeRefresh,
 		user.TokenVersion,
+		sessionID,
 		s.cfg.JWTRefreshExpire,
 	)
 	if err != nil {
+		rollbackSession()
 		return nil, "", err
 	}
 
-	// 5. 保存 Refresh Token 到 Redis
+	// 7. 保存 Refresh Token 到 Redis
 	err = s.refreshTokenStore.Save(
 		ctx,
 		refreshJTI,
 		user.ID,
+		sessionID,
 		s.cfg.JWTRefreshExpire,
 	)
 	if err != nil {
+		rollbackSession()
 		return nil, "", err
 	}
 
-	// 6. 返回登录结果
+	// 8. 返回登录结果
 	return &dto.LoginResponse{
 		AccessToken: accessToken,
 		TokenType:   "Bearer",
@@ -253,12 +284,24 @@ func (s *AuthService) Refresh(
 		return nil, ErrInvalidRefreshToken
 	}
 
+	sessionID := claims.SessionID
+
+	// 验证 Session
+	_, err = s.sessionService.ValidateSession(
+		sessionID,
+		userID,
+	)
+	if err != nil {
+		return nil, ErrInvalidRefreshToken
+	}
+
 	// 3. 生成新的 Access Token
 	newAccessToken, _, err := jwtUtil.GenerateTokenWithVersion(
 		s.cfg.JWTAccessSecret,
 		user.ID,
 		jwtUtil.TokenTypeAccess,
 		user.TokenVersion,
+		sessionID,
 		s.cfg.JWTAccessExpire,
 	)
 	if err != nil {
@@ -268,9 +311,10 @@ func (s *AuthService) Refresh(
 	// 4. 生成新的 Refresh Token
 	newRefreshToken, newJTI, err := jwtUtil.GenerateTokenWithVersion(
 		s.cfg.JWTRefreshSecret,
-		userID,
+		user.ID,
 		jwtUtil.TokenTypeRefresh,
 		user.TokenVersion,
+		sessionID,
 		s.cfg.JWTRefreshExpire,
 	)
 	if err != nil {
@@ -283,6 +327,7 @@ func (s *AuthService) Refresh(
 		claims.ID,
 		newJTI,
 		userID,
+		claims.SessionID,
 		s.cfg.JWTRefreshExpire,
 	)
 	if err != nil {
@@ -318,16 +363,21 @@ func (s *AuthService) Logout(
 
 	userID := uint(userID64)
 
-	// 3. 删除 Redis 中对应用户的 Refresh Token
-	if err := s.refreshTokenStore.Delete(
-		ctx,
-		claims.ID,
+	// 3. 验证 Session
+	_, err = s.sessionService.ValidateSession(
+		claims.SessionID,
 		userID,
-	); err != nil {
-		return err
+	)
+	if err != nil {
+		return ErrInvalidRefreshToken
 	}
 
-	return nil
+	// 4. 撤销整个 Session
+	return s.sessionService.RevokeSession(
+		ctx,
+		userID,
+		claims.SessionID,
+	)
 }
 
 // LogoutAll 退出当前用户的所有设备
@@ -336,24 +386,8 @@ func (s *AuthService) LogoutAll(
 	userID uint,
 ) error {
 	if userID == 0 {
-		return errors.New("invalid user id")
+		return ErrInvalidSession
 	}
 
-	// 1. 递增 TokenVersion，使所有旧 Token 失效
-	if err := s.userRepo.IncrementTokenVersion(userID); err != nil {
-		return err
-	}
-
-	// 2. 删除 Redis 中该用户的所有 Refresh Token
-	if err := s.refreshTokenStore.RevokeAll(ctx, userID); err != nil {
-		// 数据库已经使旧 Token 失效，因此 Redis 清理失败不应
-		// 导致接口返回失败，避免用户误以为退出操作未成功。
-		log.Printf(
-			"revoke all refresh tokens failed, userID=%d, error=%v",
-			userID,
-			err,
-		)
-	}
-
-	return nil
+	return s.sessionService.RevokeAllSessions(ctx, userID)
 }

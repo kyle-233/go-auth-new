@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"strings"
 	"time"
@@ -211,8 +212,8 @@ func (s *PasswordResetService) ResetPassword(
 		return err
 	}
 
-	// 7. 原子消费 Token 并更新密码
-	err = s.passwordResetRepo.ConsumeAndUpdatePassword(
+	// 7. 原子消费 Token、更新密码、递增 TokenVersion、撤销 Session
+	sessions, err := s.passwordResetRepo.ConsumeAndUpdatePassword(
 		record.ID,
 		record.UserID,
 		string(hashedPassword),
@@ -227,9 +228,20 @@ func (s *PasswordResetService) ResetPassword(
 		return err
 	}
 
-	// 8. 撤销该用户所有 Refresh Token
-	// Redis 清理失败不影响密码重置结果，TokenVersion 已经使旧 Token 失效。
-	_ = s.refreshTokenStore.RevokeAll(ctx, record.UserID)
+	// 8. 清理 Redis 中所有 Session 的 Refresh Token
+	sessionTTLs := buildSessionTTLs(sessions, time.Now())
+
+	if err := s.refreshTokenStore.RevokeAll(
+		ctx,
+		record.UserID,
+		sessionTTLs,
+	); err != nil {
+		log.Printf(
+			"failed to revoke refresh tokens after password reset, userID=%d, error=%v",
+			record.UserID,
+			err,
+		)
+	}
 
 	return nil
 }
