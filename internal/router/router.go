@@ -1,0 +1,104 @@
+package router
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/kyle-233/go-auth-new/config"
+	"github.com/kyle-233/go-auth-new/internal/handler"
+	"github.com/kyle-233/go-auth-new/internal/middleware"
+	"github.com/kyle-233/go-auth-new/internal/repository"
+	"github.com/kyle-233/go-auth-new/internal/service"
+	"github.com/kyle-233/go-auth-new/pkg/redis"
+
+	goredis "github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
+)
+
+func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.Config) {
+	// 初始化 Repository
+	userRepo := repository.NewUserRepository(db)
+	emailVerificationRepo := repository.NewEmailVerificationRepository(db)
+	passwordResetRepo := repository.NewPasswordResetRepository(db)
+
+	// 初始化 Redis Store
+	refreshTokenStore := redis.NewRefreshTokenStore(redisClient)
+	emailRateLimitStore := redis.NewEmailRateLimitStore(redisClient)
+	passwordResetRateLimitStore := redis.NewPasswordResetRateLimitStore(redisClient)
+
+	// 初始化 Service
+	userService := service.NewUserService(userRepo, refreshTokenStore)
+	emailService := service.NewEmailService(cfg)
+	emailVerificationService := service.NewEmailVerificationService(
+		emailVerificationRepo,
+		userRepo,
+		emailService,
+		emailRateLimitStore,
+		cfg,
+	)
+	authService := service.NewAuthService(userRepo, cfg, refreshTokenStore, emailVerificationService)
+	passwordResetService := service.NewPasswordResetService(
+		passwordResetRepo,
+		userRepo,
+		emailService,
+		passwordResetRateLimitStore,
+		refreshTokenStore,
+		cfg,
+	)
+
+	// 初始化 Handler
+	userHandler := handler.NewUserHandler(userService)
+	authHandler := handler.NewAuthHandler(authService, cfg)
+	emailVerificationHandler := handler.NewEmailVerificationHandler(
+		emailVerificationService,
+	)
+	passwordResetHandler := handler.NewPasswordResetHandler(
+		passwordResetService,
+	)
+
+	// 注册路由
+	api := r.Group("/api/v1")
+	{
+		// 用户模块
+		users := api.Group("/users")
+		{
+			users.GET("", userHandler.GetUserList)
+			users.GET("/:id", userHandler.GetUserByID)
+		}
+		// 认证模块
+		auth := api.Group("/auth")
+		{
+			auth.POST("/register", authHandler.Register)
+			auth.POST("/login", authHandler.Login)
+			auth.POST("/refresh", authHandler.Refresh)
+			auth.POST("/logout", authHandler.Logout)
+
+			// 邮箱模块
+			email := auth.Group("/email")
+			{
+				email.POST("/verify", emailVerificationHandler.VerifyEmail)
+				email.POST("/resend", emailVerificationHandler.ResendVerificationEmail)
+			}
+
+			// 密码模块
+			password := auth.Group("/password")
+			{
+				password.POST("/forgot", passwordResetHandler.RequestPasswordReset)
+				password.POST("/reset", passwordResetHandler.ResetPassword)
+			}
+		}
+
+		// 需要登录认证的路由
+		protected := api.Group("")
+		protected.Use(middleware.AuthMiddleware(cfg, userRepo))
+		{
+			// 后续需要登录才能访问的接口
+
+			protected.GET("/users/me", userHandler.GetMe)
+			// 更新当前用户资料
+			protected.PATCH("/users/me", userHandler.UpdateMe)
+
+			protected.PATCH("/users/me/password", userHandler.ChangePassword)
+
+			protected.POST("/auth/logout-all", authHandler.LogoutAll)
+		}
+	}
+}
