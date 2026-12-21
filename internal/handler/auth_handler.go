@@ -72,46 +72,77 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	// 2. 调用 Service
+	// 2. 获取设备信息
 	deviceName := c.GetHeader("X-Device-Name")
 	if deviceName == "" {
 		deviceName = "Unknown Device"
 	}
+
+	clientIP := c.ClientIP()
+
 	device := dto.CreateSessionRequest{
 		DeviceName: deviceName,
 		UserAgent:  c.Request.UserAgent(),
-		IPAddress:  c.ClientIP(),
+		IPAddress:  clientIP,
 	}
 
+	// 3. 调用 Service
 	result, refreshToken, err := h.authService.Login(
 		c.Request.Context(),
 		req,
 		device,
+		clientIP,
 	)
 
 	if err != nil {
-		if errors.Is(err, service.ErrInvalidCredentials) {
+		switch {
+		case errors.Is(err, service.ErrInvalidCredentials):
 			response.Fail(
 				c,
 				http.StatusUnauthorized,
 				40101,
 				"invalid email or password",
 			)
-			return
-		}
 
-		response.Fail(
-			c,
-			http.StatusInternalServerError,
-			50001,
-			"internal server error",
-		)
+		case errors.Is(err, service.ErrLoginAccountLocked):
+			response.Fail(
+				c,
+				http.StatusTooManyRequests,
+				42901,
+				"too many failed login attempts, try again later",
+			)
+
+		case errors.Is(err, service.ErrLoginIPLimited):
+			response.Fail(
+				c,
+				http.StatusTooManyRequests,
+				42902,
+				"too many login requests, try again later",
+			)
+		case errors.Is(err, service.ErrLoginRateLimitUnavailable):
+			response.Fail(
+				c,
+				http.StatusServiceUnavailable,
+				50301,
+				"login service temporarily unavailable",
+			)
+
+		default:
+			// Redis 限流存储故障时不能放行登录。
+			// 这里暂时将非业务错误视为服务端错误。
+			response.Fail(
+				c,
+				http.StatusInternalServerError,
+				50001,
+				"internal server error",
+			)
+		}
 		return
 	}
 
+	// 4. 设置 Cookie
 	c.SetSameSite(http.SameSiteLaxMode)
 
-	// 3. 设置 Refresh Token Cookie
 	c.SetCookie(
 		"refresh_token",
 		refreshToken,
@@ -122,7 +153,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		true,
 	)
 
-	// 4. 返回登录结果
+	// 5. 返回登录结果
 	response.SuccessWithMessage(c, "login successful", result)
 }
 

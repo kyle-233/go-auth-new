@@ -25,6 +25,17 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 	emailRateLimitStore := redis.NewEmailRateLimitStore(redisClient)
 	passwordResetRateLimitStore := redis.NewPasswordResetRateLimitStore(redisClient)
 
+	loginRateLimitStore := redis.NewLoginRateLimitStore(redisClient)
+
+	loginRateLimitService := service.NewLoginRateLimitService(
+		loginRateLimitStore,
+		cfg,
+	)
+
+	if err := loginRateLimitService.Validate(); err != nil {
+		panic(err)
+	}
+
 	// 初始化 Service
 	sessionService := service.NewSessionService(
 		sessionRepo,
@@ -46,6 +57,7 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 		refreshTokenStore,
 		emailVerificationService,
 		sessionService,
+		loginRateLimitService,
 	)
 	passwordResetService := service.NewPasswordResetService(
 		passwordResetRepo,

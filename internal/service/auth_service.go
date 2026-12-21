@@ -25,12 +25,27 @@ var (
 	ErrInvalidRefreshToken = errors.New("invalid refresh token")
 )
 
+// dummyPasswordHash 用于邮箱不存在时执行 bcrypt 比较，降低用户枚举风险。
+// 该 Hash 不是任何真实用户的密码 Hash。
+var dummyPasswordHash = func() []byte {
+	hash, err := bcrypt.GenerateFromPassword(
+		[]byte("dummy-password-not-used-for-authentication"),
+		bcrypt.DefaultCost,
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	return hash
+}()
+
 type AuthService struct {
 	userRepo                 *repository.UserRepository
 	cfg                      *config.Config
 	refreshTokenStore        *redis.RefreshTokenStore
 	emailVerificationService *EmailVerificationService
 	sessionService           *SessionService
+	loginRateLimitService    *LoginRateLimitService
 }
 
 type RefreshResult struct {
@@ -44,6 +59,7 @@ func NewAuthService(
 	refreshTokenStore *redis.RefreshTokenStore,
 	emailVerificationService *EmailVerificationService,
 	sessionService *SessionService,
+	loginRateLimitService *LoginRateLimitService,
 ) *AuthService {
 	return &AuthService{
 		userRepo:                 userRepo,
@@ -51,6 +67,7 @@ func NewAuthService(
 		refreshTokenStore:        refreshTokenStore,
 		emailVerificationService: emailVerificationService,
 		sessionService:           sessionService,
+		loginRateLimitService:    loginRateLimitService,
 	}
 }
 
@@ -140,31 +157,67 @@ func (s *AuthService) Login(
 	ctx context.Context,
 	req dto.LoginRequest,
 	device dto.CreateSessionRequest,
+	ip string,
 ) (*dto.LoginResponse, string, error) {
 
 	// 1. 规范化邮箱
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 
-	// 2. 查询用户
+	// 2. 登录前检查 IP 限流和账号锁定
+	if err := s.loginRateLimitService.CheckLogin(ctx, email, ip); err != nil {
+		return nil, "", err
+	}
+
+	// 统一处理登录失败：记录失败次数
+	recordFailure := func() error {
+		locked, err := s.loginRateLimitService.RecordFailure(ctx, email)
+		if err != nil {
+			return err
+		}
+
+		if locked {
+			return ErrLoginAccountLocked
+		}
+
+		return nil
+	}
+
+	// 3. 查询用户
 	user, err := s.userRepo.FindByEmail(email)
 	if err != nil {
 		return nil, "", err
 	}
 
-	if user == nil {
-		return nil, "", ErrInvalidCredentials
+	// 4. 选择用于 bcrypt 比较的 Hash
+	passwordHash := dummyPasswordHash
+
+	if user != nil {
+		passwordHash = []byte(user.Password)
 	}
 
-	// 3. 验证密码
-	err = bcrypt.CompareHashAndPassword(
-		[]byte(user.Password),
-		[]byte(req.Password),
+	// bcrypt 最多接受 72 字节密码。
+	// 对超长密码使用固定替代值进行比较，避免提前返回造成时间差异。
+	password := []byte(req.Password)
+	invalidPasswordLength := len(password) > 72
+
+	if invalidPasswordLength {
+		password = []byte("dummy-invalid-password")
+	}
+
+	compareErr := bcrypt.CompareHashAndPassword(
+		passwordHash,
+		password,
 	)
-	if err != nil {
+
+	if user == nil || invalidPasswordLength || compareErr != nil {
+		if err := recordFailure(); err != nil {
+			return nil, "", err
+		}
+
 		return nil, "", ErrInvalidCredentials
 	}
 
-	// 4. 创建登录 Session
+	// 5. 创建登录 Session
 	device.UserID = user.ID
 
 	session, err := s.sessionService.CreateSession(device)
@@ -186,7 +239,7 @@ func (s *AuthService) Login(
 		}
 	}
 
-	// 5. 生成 Access Token
+	// 6. 生成 Access Token
 	accessToken, _, err := jwtUtil.GenerateTokenWithVersion(
 		s.cfg.JWTAccessSecret,
 		user.ID,
@@ -200,7 +253,7 @@ func (s *AuthService) Login(
 		return nil, "", err
 	}
 
-	// 6. 生成 Refresh Token
+	// 7. 生成 Refresh Token
 	refreshToken, refreshJTI, err := jwtUtil.GenerateTokenWithVersion(
 		s.cfg.JWTRefreshSecret,
 		user.ID,
@@ -214,7 +267,7 @@ func (s *AuthService) Login(
 		return nil, "", err
 	}
 
-	// 7. 保存 Refresh Token 到 Redis
+	// 8. 保存 Refresh Token 到 Redis
 	err = s.refreshTokenStore.Save(
 		ctx,
 		refreshJTI,
@@ -227,7 +280,18 @@ func (s *AuthService) Login(
 		return nil, "", err
 	}
 
-	// 8. 返回登录结果
+	// 9. 登录成功，重置账号失败次数
+	if err := s.loginRateLimitService.ResetFailures(ctx, email); err != nil {
+		// 限流状态清理失败不应忽略，应记录日志供排查。
+		// 登录凭据和 Session 已经创建，当前仍返回登录成功。
+		log.Printf(
+			"reset login failures failed, userID=%d, error=%v",
+			user.ID,
+			err,
+		)
+	}
+
+	// 10. 返回登录结果
 	return &dto.LoginResponse{
 		AccessToken: accessToken,
 		TokenType:   "Bearer",

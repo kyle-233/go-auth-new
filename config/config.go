@@ -41,6 +41,16 @@ type Config struct {
 
 	PasswordResetURL    string
 	PasswordResetExpire time.Duration
+
+	// Login Rate Limit
+	LoginMaxFailures   int
+	LoginFailureWindow time.Duration
+	LoginLockDuration  time.Duration
+	LoginIPMaxAttempts int
+	LoginIPWindow      time.Duration
+
+	LoginMaxLockDuration time.Duration
+	LoginLockLevelTTL    time.Duration
 }
 
 func LoadConfig() (*Config, error) {
@@ -114,6 +124,41 @@ func LoadConfig() (*Config, error) {
 			"EMAIL_VERIFICATION_EXPIRE",
 			15*time.Minute,
 		),
+
+		// Login Rate Limit
+		LoginMaxFailures: getIntEnv(
+			"LOGIN_MAX_FAILURES",
+			5,
+		),
+
+		LoginFailureWindow: getDurationEnv(
+			"LOGIN_FAILURE_WINDOW",
+			15*time.Minute,
+		),
+
+		LoginLockDuration: getDurationEnv(
+			"LOGIN_LOCK_DURATION",
+			15*time.Minute,
+		),
+
+		LoginIPMaxAttempts: getIntEnv(
+			"LOGIN_IP_MAX_ATTEMPTS",
+			20,
+		),
+
+		LoginIPWindow: getDurationEnv(
+			"LOGIN_IP_WINDOW",
+			time.Minute,
+		),
+
+		LoginMaxLockDuration: getDurationEnv(
+			"LOGIN_MAX_LOCK_DURATION",
+			60*time.Minute,
+		),
+		LoginLockLevelTTL: getDurationEnv(
+			"LOGIN_LOCK_LEVEL_TTL",
+			30*24*time.Hour,
+		),
 	}
 
 	// log.Printf("Config: %+v", cfg)
@@ -162,4 +207,19 @@ func getDurationEnv(key string, fallback time.Duration) time.Duration {
 	}
 
 	return duration
+}
+
+func getIntEnv(key string, fallback int) int {
+	value := os.Getenv(key)
+
+	if value == "" {
+		return fallback
+	}
+
+	result, err := strconv.Atoi(value)
+	if err != nil || result <= 0 {
+		return fallback
+	}
+
+	return result
 }
