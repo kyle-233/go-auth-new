@@ -51,6 +51,8 @@ type Config struct {
 
 	LoginMaxLockDuration time.Duration
 	LoginLockLevelTTL    time.Duration
+
+	LoginAuditRetention time.Duration
 }
 
 func LoadConfig() (*Config, error) {
@@ -159,6 +161,7 @@ func LoadConfig() (*Config, error) {
 			"LOGIN_LOCK_LEVEL_TTL",
 			30*24*time.Hour,
 		),
+		LoginAuditRetention: getDurationEnv("LOGIN_AUDIT_RETENTION", 180*24*time.Hour),
 	}
 
 	// log.Printf("Config: %+v", cfg)

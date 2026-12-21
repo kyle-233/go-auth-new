@@ -9,6 +9,11 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+var (
+	ErrLastAdmin   = errors.New("cannot demote the last administrator")
+	ErrInvalidRole = errors.New("invalid user role")
+)
+
 type UserRepository struct {
 	db *gorm.DB
 }
@@ -53,18 +58,32 @@ func (r *UserRepository) FindByNickname(nickname string) (*model.User, error) {
 }
 
 // 获取用户列表
-func (r *UserRepository) FindAll(page, pageSize int) ([]model.User, int64, error) {
+// FindAll 获取用户列表
+func (r *UserRepository) FindAll(
+	page, pageSize int,
+) ([]model.User, int64, error) {
 	var users []model.User
 	var total int64
 
-	if err := r.db.Model(&model.User{}).Count(&total).Error; err != nil {
+	query := r.db.Model(&model.User{})
+
+	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
 	offset := (page - 1) * pageSize
 
-	err := r.db.
-		Select("id", "username", "email", "nickname", "avatar", "email_verified", "created_at", "updated_at").
+	err := query.
+		Select(
+			"id",
+			"nickname",
+			"email",
+			"avatar",
+			"role",
+			"email_verified",
+			"created_at",
+			"updated_at",
+		).
 		Order("id DESC").
 		Limit(pageSize).
 		Offset(offset).
@@ -120,14 +139,19 @@ func (r *UserRepository) FindByID(id uint) (*model.User, error) {
 }
 
 // UpdateFields 更新用户指定字段
+// UpdateFields 更新用户允许修改的资料字段
 func (r *UserRepository) UpdateFields(
 	id uint,
 	updates map[string]interface{},
 ) error {
+	if id == 0 || len(updates) == 0 {
+		return errors.New("invalid user update")
+	}
+
+	// 只允许修改普通资料
 	allowedFields := map[string]bool{
 		"nickname": true,
 		"avatar":   true,
-		"email":    true,
 	}
 
 	for field := range updates {
@@ -284,4 +308,57 @@ func (r *UserRepository) IncrementTokenVersion(userID uint) error {
 	}
 
 	return nil
+}
+
+// UpdateRole 修改用户角色
+func (r *UserRepository) UpdateRole(
+	userID uint,
+	role string,
+) error {
+	if userID == 0 {
+		return errors.New("invalid user id")
+	}
+
+	if role != model.UserRoleUser && role != model.UserRoleAdmin {
+		return ErrInvalidRole
+	}
+
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		// 1. 锁定当前所有管理员记录。
+		// 角色变更操作通过这些行锁串行化。
+		var admins []model.User
+
+		if err := tx.
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("role = ?", model.UserRoleAdmin).
+			Order("id ASC").
+			Find(&admins).Error; err != nil {
+			return err
+		}
+
+		// 2. 锁定目标用户
+		var user model.User
+
+		if err := tx.
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&user, userID).Error; err != nil {
+			return err
+		}
+
+		// 3. 角色没有变化，无需更新
+		if user.Role == role {
+			return nil
+		}
+
+		// 4. 防止降级最后一个管理员
+		if user.Role == model.UserRoleAdmin &&
+			role == model.UserRoleUser &&
+			len(admins) <= 1 {
+			return ErrLastAdmin
+		}
+
+		// 5. 更新角色
+		return tx.Model(&user).
+			Update("role", role).Error
+	})
 }

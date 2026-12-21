@@ -16,6 +16,7 @@ import (
 const (
 	ContextUserIDKey    = "userID"
 	ContextSessionIDKey = "sessionID"
+	ContextUserRoleKey  = "userRole"
 )
 
 // AuthMiddleware JWT 身份认证中间件
@@ -170,8 +171,10 @@ func AuthMiddleware(
 		}
 
 		// 12. 保存认证信息到 Gin Context
+		// 保存认证信息到 Gin Context
 		c.Set(ContextUserIDKey, userID)
 		c.Set(ContextSessionIDKey, claims.SessionID)
+		c.Set(ContextUserRoleKey, user.Role)
 
 		// 13. 继续执行后续 Handler
 		c.Next()

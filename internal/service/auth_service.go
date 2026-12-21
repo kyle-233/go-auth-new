@@ -46,6 +46,7 @@ type AuthService struct {
 	emailVerificationService *EmailVerificationService
 	sessionService           *SessionService
 	loginRateLimitService    *LoginRateLimitService
+	loginAuditService        *LoginAuditService
 }
 
 type RefreshResult struct {
@@ -60,6 +61,7 @@ func NewAuthService(
 	emailVerificationService *EmailVerificationService,
 	sessionService *SessionService,
 	loginRateLimitService *LoginRateLimitService,
+	loginAuditService *LoginAuditService,
 ) *AuthService {
 	return &AuthService{
 		userRepo:                 userRepo,
@@ -68,6 +70,7 @@ func NewAuthService(
 		emailVerificationService: emailVerificationService,
 		sessionService:           sessionService,
 		loginRateLimitService:    loginRateLimitService,
+		loginAuditService:        loginAuditService,
 	}
 }
 
@@ -165,6 +168,29 @@ func (s *AuthService) Login(
 
 	// 2. 登录前检查 IP 限流和账号锁定
 	if err := s.loginRateLimitService.CheckLogin(ctx, email, ip); err != nil {
+		event := ""
+
+		switch {
+		case errors.Is(err, ErrLoginAccountLocked):
+			event = model.LoginAuditAccountLocked
+
+		case errors.Is(err, ErrLoginIPLimited):
+			event = model.LoginAuditIPLimited
+
+		case errors.Is(err, ErrLoginRateLimitUnavailable):
+			event = model.LoginAuditRateLimitUnavailable
+		}
+
+		if event != "" {
+			s.recordLoginAudit(ctx, LoginAuditInput{
+				Email:      email,
+				Event:      event,
+				IPAddress:  ip,
+				UserAgent:  device.UserAgent,
+				DeviceName: device.DeviceName,
+			})
+		}
+
 		return nil, "", err
 	}
 
@@ -210,7 +236,34 @@ func (s *AuthService) Login(
 	)
 
 	if user == nil || invalidPasswordLength || compareErr != nil {
+		var userID *uint
+		if user != nil {
+			userID = &user.ID
+		}
+
+		// 先记录密码验证失败
+		s.recordLoginAudit(ctx, LoginAuditInput{
+			UserID:     userID,
+			Email:      email,
+			Event:      model.LoginAuditFailed,
+			IPAddress:  ip,
+			UserAgent:  device.UserAgent,
+			DeviceName: device.DeviceName,
+		})
+
+		// 更新登录失败次数
 		if err := recordFailure(); err != nil {
+			if errors.Is(err, ErrLoginAccountLocked) {
+				s.recordLoginAudit(ctx, LoginAuditInput{
+					UserID:     userID,
+					Email:      email,
+					Event:      model.LoginAuditAccountLocked,
+					IPAddress:  ip,
+					UserAgent:  device.UserAgent,
+					DeviceName: device.DeviceName,
+				})
+			}
+
 			return nil, "", err
 		}
 
@@ -290,6 +343,15 @@ func (s *AuthService) Login(
 			err,
 		)
 	}
+
+	s.recordLoginAudit(ctx, LoginAuditInput{
+		UserID:     &user.ID,
+		Email:      email,
+		Event:      model.LoginAuditSuccess,
+		IPAddress:  ip,
+		UserAgent:  device.UserAgent,
+		DeviceName: device.DeviceName,
+	})
 
 	// 10. 返回登录结果
 	return &dto.LoginResponse{
@@ -454,4 +516,17 @@ func (s *AuthService) LogoutAll(
 	}
 
 	return s.sessionService.RevokeAllSessions(ctx, userID)
+}
+
+func (s *AuthService) recordLoginAudit(
+	ctx context.Context,
+	input LoginAuditInput,
+) {
+	if s.loginAuditService == nil {
+		return
+	}
+
+	if err := s.loginAuditService.Record(ctx, input); err != nil {
+		log.Printf("failed to record login audit: %v", err)
+	}
 }

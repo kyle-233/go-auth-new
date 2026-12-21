@@ -13,12 +13,18 @@ import (
 	"gorm.io/gorm"
 )
 
-func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.Config) {
+func Setup(
+	r *gin.Engine,
+	db *gorm.DB,
+	redisClient *goredis.Client,
+	cfg *config.Config,
+) *service.LoginAuditService {
 	// 初始化 Repository
 	userRepo := repository.NewUserRepository(db)
 	emailVerificationRepo := repository.NewEmailVerificationRepository(db)
 	passwordResetRepo := repository.NewPasswordResetRepository(db)
 	sessionRepo := repository.NewUserSessionRepository(db)
+	loginAuditRepo := repository.NewLoginAuditRepository(db)
 
 	// 初始化 Redis Store
 	refreshTokenStore := redis.NewRefreshTokenStore(redisClient)
@@ -35,6 +41,8 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 	if err := loginRateLimitService.Validate(); err != nil {
 		panic(err)
 	}
+
+	loginAuditService := service.NewLoginAuditService(loginAuditRepo)
 
 	// 初始化 Service
 	sessionService := service.NewSessionService(
@@ -58,6 +66,7 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 		emailVerificationService,
 		sessionService,
 		loginRateLimitService,
+		loginAuditService,
 	)
 	passwordResetService := service.NewPasswordResetService(
 		passwordResetRepo,
@@ -78,6 +87,12 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 		passwordResetService,
 	)
 	sessionHandler := handler.NewSessionHandler(sessionService)
+	loginAuditHandler := handler.NewLoginAuditHandler(loginAuditService)
+	adminLoginAuditHandler := handler.NewAdminLoginAuditHandler(
+		loginAuditService,
+	)
+
+	adminUserHandler := handler.NewAdminUserHandler(userService)
 
 	// 注册路由
 	api := r.Group("/api/v1")
@@ -134,6 +149,35 @@ func Setup(r *gin.Engine, db *gorm.DB, redisClient *goredis.Client, cfg *config.
 			// Session 管理
 			protected.GET("/sessions", sessionHandler.GetSessions)
 			protected.DELETE("/sessions/:sessionID", sessionHandler.RevokeSession)
+
+			protected.GET(
+				"/login-audits",
+				loginAuditHandler.GetMyLoginAudits,
+			)
 		}
+
+		adminGroup := api.Group("/admin")
+		adminGroup.Use(
+			middleware.AuthMiddleware(
+				cfg,
+				userRepo,
+				sessionRepo,
+			),
+		)
+		adminGroup.Use(middleware.AdminMiddleware())
+
+		adminGroup.GET(
+			"/login-audits",
+			adminLoginAuditHandler.GetLoginAudits,
+		)
+
+		adminGroup.GET("/users", adminUserHandler.GetUsers)
+
+		adminGroup.PATCH(
+			"/users/:id/role",
+			adminUserHandler.UpdateUserRole,
+		)
 	}
+
+	return loginAuditService
 }

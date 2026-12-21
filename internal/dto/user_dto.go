@@ -1,8 +1,8 @@
 package dto
 
 type UpdateUserRequest struct {
-	Nickname *string `json:"nickname"`
-	Avatar   *string `json:"avatar"`
+	Nickname *string `json:"nickname" binding:"omitempty,min=2,max=64"`
+	Avatar   *string `json:"avatar" binding:"omitempty,max=500"`
 }
 
 type ChangePasswordRequest struct {

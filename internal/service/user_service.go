@@ -25,6 +25,11 @@ var (
 	ErrPasswordMismatch   = errors.New("password confirmation does not match")
 )
 
+var (
+	ErrLastAdmin   = repository.ErrLastAdmin
+	ErrInvalidRole = repository.ErrInvalidRole
+)
+
 type UserService struct {
 	userRepo          *repository.UserRepository
 	refreshTokenStore *redis.RefreshTokenStore
@@ -264,4 +269,29 @@ func (s *UserService) ChangePassword(
 	}
 
 	return nil
+}
+
+// UpdateUserRole 管理员修改用户角色
+func (s *UserService) UpdateUserRole(
+	userID uint,
+	role string,
+) error {
+	if userID == 0 {
+		return ErrInvalidUserUpdate
+	}
+
+	if role != model.UserRoleUser && role != model.UserRoleAdmin {
+		return ErrInvalidUserUpdate
+	}
+
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return err
+	}
+
+	if user == nil {
+		return ErrUserNotFound
+	}
+
+	return s.userRepo.UpdateRole(userID, role)
 }
