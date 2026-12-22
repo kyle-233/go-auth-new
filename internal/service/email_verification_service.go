@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/kyle-233/go-auth-new/config"
 	"github.com/kyle-233/go-auth-new/internal/model"
 	"github.com/kyle-233/go-auth-new/internal/repository"
@@ -306,7 +307,6 @@ func (s *EmailVerificationService) SendEmailChangeVerification(
 }
 
 // ConfirmEmailChange 确认更换邮箱
-// ConfirmEmailChange 确认更换邮箱
 func (s *EmailVerificationService) ConfirmEmailChange(
 	ctx context.Context,
 	token string,
@@ -358,6 +358,10 @@ func (s *EmailVerificationService) ConfirmEmailChange(
 			return ErrEmailVerificationTokenInvalid
 		}
 
+		if isEmailUniqueViolation(err) {
+			return ErrEmailAlreadyInUse
+		}
+
 		return err
 	}
 
@@ -370,4 +374,20 @@ func (s *EmailVerificationService) ConfirmEmailChange(
 	}
 
 	return nil
+}
+
+// isEmailUniqueViolation 判断是否为 PostgreSQL 唯一索引冲突
+func isEmailUniqueViolation(err error) bool {
+	// 兼容 GORM TranslateError
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+
+	// 兼容 PostgreSQL 原始错误
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+
+	return false
 }
