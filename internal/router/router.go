@@ -57,6 +57,7 @@ func Setup(
 		userRepo,
 		emailService,
 		emailRateLimitStore,
+		sessionService,
 		cfg,
 	)
 	authService := service.NewAuthService(
@@ -93,6 +94,9 @@ func Setup(
 	)
 
 	adminUserHandler := handler.NewAdminUserHandler(userService)
+	emailChangeHandler := handler.NewEmailChangeHandler(
+		emailVerificationService,
+	)
 
 	// 注册路由
 	api := r.Group("/api/v1")
@@ -153,6 +157,17 @@ func Setup(
 			protected.GET(
 				"/login-audits",
 				loginAuditHandler.GetMyLoginAudits,
+			)
+
+			// 邮箱更换
+			protected.POST(
+				"/users/me/email/change",
+				emailChangeHandler.SendVerification,
+			)
+
+			protected.POST(
+				"/users/me/email/confirm",
+				emailChangeHandler.Confirm,
 			)
 		}
 

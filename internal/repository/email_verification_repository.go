@@ -43,11 +43,13 @@ func (r *EmailVerificationRepository) FindByTokenHash(
 	return &record, nil
 }
 
-func (r *EmailVerificationRepository) DeleteByUserID(
+// DeleteByUserIDAndPurpose 根据用户和验证用途删除记录
+func (r *EmailVerificationRepository) DeleteByUserIDAndPurpose(
 	userID uint,
+	purpose string,
 ) error {
 	return r.db.
-		Where("user_id = ?", userID).
+		Where("user_id = ? AND purpose = ?", userID, purpose).
 		Delete(&model.EmailVerification{}).
 		Error
 }
@@ -111,6 +113,57 @@ func (r *EmailVerificationRepository) ConsumeAndVerify(
 			Model(&model.User{}).
 			Where("id = ?", userID).
 			Updates(map[string]any{
+				"email_verified":    true,
+				"email_verified_at": now,
+			})
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		return nil
+	})
+}
+
+// ConsumeAndChangeEmail 消费验证 Token 并更新用户邮箱
+func (r *EmailVerificationRepository) ConsumeAndChangeEmail(
+	recordID uint,
+	userID uint,
+	newEmail string,
+	now time.Time,
+) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		// 1. 原子消费 Token
+		result := tx.
+			Model(&model.EmailVerification{}).
+			Where(
+				"id = ? AND user_id = ? AND email = ? AND purpose = ? AND used_at IS NULL AND expires_at > ?",
+				recordID,
+				userID,
+				newEmail,
+				model.EmailVerificationPurposeChange,
+				now,
+			).
+			Update("used_at", now)
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		// 2. 更新用户邮箱，并重置邮箱验证时间
+		result = tx.
+			Model(&model.User{}).
+			Where("id = ?", userID).
+			Updates(map[string]any{
+				"email":             newEmail,
 				"email_verified":    true,
 				"email_verified_at": now,
 			})
